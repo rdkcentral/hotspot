@@ -1083,6 +1083,9 @@ STATIC bool hotspotfd_isValidIpAddress(char *ipAddress)
 }
 
 #ifdef WAN_FAILOVER_SUPPORTED
+/* Last CurrentActiveInterface value acted on, used to drop repeated notifications */
+STATIC char old_wan_active_iface[kMax_IPAddressLength] = {0};
+
 STATIC bool hotspot_isRemoteWan(char *wan_interface)
 {
      char psm_val[128] = {0};
@@ -1126,6 +1129,14 @@ STATIC bool hotspot_check_wan_failover_status(char *val)
      strncpy(cbuff, val, sizeof(cbuff) - 1);
      cbuff[sizeof(cbuff) - 1] = '\0';
      CcspTraceInfo(("HotspotTunnelEvent : %s New value of CurrentActiveInterface is -= %s\n",__FUNCTION__, cbuff));
+
+     if (strncmp(cbuff, old_wan_active_iface, sizeof(old_wan_active_iface) - 1) == 0) {
+         CcspTraceInfo(("HotspotTunnelEvent : %s CurrentActiveInterface unchanged (%s), skipping duplicate tunnel rebuild\n", __FUNCTION__, cbuff));
+         return wanFailover;
+     }
+     strncpy(old_wan_active_iface, cbuff, sizeof(old_wan_active_iface) - 1);
+     old_wan_active_iface[sizeof(old_wan_active_iface) - 1] = '\0';
+
      isRemoteWANEnabled = hotspot_isRemoteWan(cbuff);
      hotspot_wan_failover(isRemoteWANEnabled);
      if(isRemoteWANEnabled)
@@ -1430,6 +1441,10 @@ STATIC void *hotspotfd_sysevent_handler(void *data)
 
 #ifdef WAN_FAILOVER_SUPPORTED
             else if (ret_value == CURRENT_WAN_IFNAME || ret_value == TEST_CURRENT_WAN_IFNAME) {
+                 if (ret_value == TEST_CURRENT_WAN_IFNAME) {
+                     /* Manual test trigger: always force re-evaluation, bypass duplicate-value guard */
+                     old_wan_active_iface[0] = '\0';
+                 }
                  hotspot_check_wan_failover_status(val);
             }
 #endif
