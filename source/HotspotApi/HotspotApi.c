@@ -394,6 +394,29 @@ void createAmenityBridges(void)
 }
 #endif /*AMENITIES_NETWORK_ENABLED*/
 
+/* True when the active WAN differs from the default WAN (wan_ifname), i.e. WAN failover is active.
+ * If either value cannot be read, assume the default WAN so hotspot is not blocked. */
+bool hotspot_is_alternate_wan(void)
+{
+    char defaultWan[64] = {0};
+    char currentWan[64] = {0};
+
+    if (0 == gSyseventfd && 1 == gre_sysevent_syscfg_init()) {
+        return false;
+    }
+    if (0 != sysevent_get(gSyseventfd, gSysevent_token, "wan_ifname", defaultWan, sizeof(defaultWan)) || '\0' == defaultWan[0]) {
+        return false;
+    }
+    if (0 != sysevent_get(gSyseventfd, gSysevent_token, "current_wan_ifname", currentWan, sizeof(currentWan)) || '\0' == currentWan[0]) {
+        return false;
+    }
+    if (0 != strcmp(defaultWan, currentWan)) {
+        CcspTraceInfo(("HOTSPOT_LIB : Current WAN %s is not default WAN %s, hotspot tunnel not allowed\n", currentWan, defaultWan));
+        return true;
+    }
+    return false;
+}
+
 int create_tunnel(char *gre_primary_endpoint){
 
    char   cmdBuf[1024];
@@ -409,6 +432,10 @@ int create_tunnel(char *gre_primary_endpoint){
                    CcspTraceError(("HOTSPOT_LIB : Sysevent failed in create_tunnel\n"));
                    return retValue;
              }
+         }
+
+         if (hotspot_is_alternate_wan()) {
+             return -1;
          }
 
          if (get_current_wan_ifname(wan_ifname, sizeof(wan_ifname)) == NULL) {

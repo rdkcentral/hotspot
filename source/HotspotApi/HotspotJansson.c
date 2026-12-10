@@ -87,6 +87,10 @@ bool jansson_rollback_tunnel_info() {
     int i = 0;
     bool gre_enable = false;
 
+    if (hotspot_is_alternate_wan()) {
+        CcspTraceInfo(("HOTSPOT_LIB : Alternate WAN active, skipping tunnel creation in %s\n", __FUNCTION__));
+        return 1;
+    }
 
     json_t *json_tun_root = json_load_file(N_HOTSPOT_JSON, 0, NULL);
     if (!json_tun_root) {

@@ -669,7 +669,7 @@ STATIC bool get_validate_ssid()
            }
            else
            {   
-               ssid_reset_mask |= (0<<i);
+               ssid_reset_mask &= ~(1<<i);
            }     
       }
       ret_b = TRUE;
@@ -1083,16 +1083,31 @@ STATIC bool hotspotfd_isValidIpAddress(char *ipAddress)
 }
 
 #ifdef WAN_FAILOVER_SUPPORTED
-STATIC bool hotspot_isRemoteWan(char *wan_interface)
+STATIC bool hotspot_isRemoteWan(char *wan_interface, bool *pStateChanged)
 {
      char psm_val[128] = {0};
 
      PsmGet(PSM_WAN_INT, psm_val, sizeof(psm_val));
      CcspTraceInfo(("HotspotTunnelEvent : Wan interface psm value %s\n", psm_val));
- 
-     if ( (strcmp(wan_interface, psm_val) == 0)){
+
+     bool isRemote = (strcmp(wan_interface, psm_val) == 0);
+
+     /* The same WAN change can be reported more than once. Re-handling it would overwrite the
+      * saved SSID state (SSIDs are already disabled by then) and rebuild the tunnels again. */
+     *pStateChanged = (isRemote != wanFailover);
+     if (!*pStateChanged) {
+         CcspTraceInfo(("HotspotTunnelEvent : WAN state unchanged (remote wan = %d), ignoring\n", isRemote));
+         return isRemote;
+     }
+
+     if (isRemote){
          wanFailover = true;
-        if(TRUE == get_validate_ssid())
+        /* Keep an already saved mask; reading again would capture the disabled state */
+        if(ssid_reset_mask != 0)
+        {
+            CcspTraceInfo(("SSID values already saved, not reading again before setting tunnel status down\n"));
+        }
+        else if(TRUE == get_validate_ssid())
         {
             CcspTraceInfo(("SSID values are updated successfully before setting tunnel status down\n"));
         }
@@ -1126,7 +1141,12 @@ STATIC bool hotspot_check_wan_failover_status(char *val)
      strncpy(cbuff, val, sizeof(cbuff) - 1);
      cbuff[sizeof(cbuff) - 1] = '\0';
      CcspTraceInfo(("HotspotTunnelEvent : %s New value of CurrentActiveInterface is -= %s\n",__FUNCTION__, cbuff));
-     isRemoteWANEnabled = hotspot_isRemoteWan(cbuff);
+     bool stateChanged = false;
+     isRemoteWANEnabled = hotspot_isRemoteWan(cbuff, &stateChanged);
+     if (!stateChanged)
+     {
+         return true;
+     }
      hotspot_wan_failover(isRemoteWANEnabled);
      if(isRemoteWANEnabled)
      {
@@ -1371,7 +1391,10 @@ STATIC void *hotspotfd_sysevent_handler(void *data)
                  if (sysevent_get(sysevent_fd_gs, sysevent_token_gs, "gre_current_endpoint" , current_EP, sizeof(current_EP))) {
                     CcspTraceError(("sysevent_get failed to get gre_current_endpoint\n"));
                  }
-                 if (current_EP[0] == '\0' || strncmp("dummy_EP", current_EP, strlen("dummy_EP")) == 0) {
+                 if (wanFailover) {
+                    CcspTraceInfo(("Remote WAN is active, hotspot tunnels must stay down, no need to recreate\n"));
+                 }
+                 else if (current_EP[0] == '\0' || strncmp("dummy_EP", current_EP, strlen("dummy_EP")) == 0) {
                     CcspTraceInfo(("Tunnels are down previously, no need to recreate\n"));
                  }
                  else
@@ -1404,7 +1427,10 @@ STATIC void *hotspotfd_sysevent_handler(void *data)
                  if (sysevent_get(sysevent_fd_gs, sysevent_token_gs, "gre_current_endpoint" , current_EP, sizeof(current_EP))) {
                     CcspTraceError(("sysevent_get failed to get gre_current_endpoint\n"));
                  }
-                 if (current_EP[0] == '\0' || strncmp("dummy_EP", current_EP, strlen("dummy_EP")) == 0) {
+                 if (wanFailover) {
+                    CcspTraceInfo(("Remote WAN is active, hotspot tunnels must stay down, no need to recreate\n"));
+                 }
+                 else if (current_EP[0] == '\0' || strncmp("dummy_EP", current_EP, strlen("dummy_EP")) == 0) {
                     CcspTraceInfo(("Tunnels are down previously, no need to recreate\n"));
                  }
                  else

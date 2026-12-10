@@ -160,6 +160,7 @@ int  update_bridge_config (int index);
 int getHotspotVapIndex(char *vapName);
 char* getIpv6Address();
 int create_tunnel(char *gre_primary_endpoint);
+bool hotspot_is_alternate_wan(void);
 int hotspot_sysevent_enable_param();
 bool get_ssid_enable(int ssidIdx);
 int checkGreInterface_Exist(int vlan_ID, char *bridge_name);
