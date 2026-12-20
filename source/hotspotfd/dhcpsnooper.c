@@ -384,20 +384,36 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
     u_int8_t * option,*next_option;
 	errno_t rc = -1;
 
+    /* length is the length of the IP packet; work with the DHCP message. */
+    if (length < kSnoop_DHCP_Options_Start)
+        return 0;
+    length -= kSnoop_DHCP_Options_Start;
+
 	/* If we're not adding agent options to packets, we can skip
 	   this. */
 	if (!add_agent_options)
 		return (length);
 
-    u_int8_t * ptr,*max_len,*padding = NULL;
+    u_int8_t * ptr,*max_len,*end,*padding = NULL;
 
         if ( 0 != memcmp(packet->options, DHCP_OPTIONS_COOKIE, 4) )
            return( length );
 
         max_len = ((u_int8_t *)packet) + gSnoopDhcpMaxAgentOptionLen;
+        /* The options end with the packet; max_len is the room to add ours. */
+        end = ((u_int8_t *)packet) + length;
+        if (end > max_len)
+            end = max_len;
         ptr = option = &packet->options[4];
 
-        while ((option < max_len) && !bNext) {
+        while ((option < end) && !bNext) {
+
+            if (*option != DHO_PAD && *option != DHO_END && option + 1 >= end) {
+                bNext = 1;
+                bDHCP = 0;
+                length = 0;
+                break;
+            }
 
             if (*option == DHO_PAD) {
 
@@ -415,7 +431,7 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
                 bDHCP = 1;
                 next_option = option + option[1] + 2;
 
-                if (next_option > max_len) {
+                if (next_option > end) {
                     bNext = 1;
                     bDHCP = 0;
                     length = 0;
@@ -437,8 +453,8 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
                     }
 
                     if (ptr != option) {
-                        memmove(ptr, option, option[1] + 2);
-                        ptr += option[1] + 2;
+                        memmove(ptr, option, next_option - option);
+                        ptr += next_option - option;
                         option = next_option;
                     } else {
                         option = ptr = next_option;
@@ -446,11 +462,21 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
                 }
 
             } else if (*option == DHO_DHCP_MAX_MESSAGE_SIZE) {
+                if (option + 4 > end) {
+                    bNext = 1;
+                    bDHCP = 0;
+                    length = 0;
+                    break;
+                }
                 max_msg_size = ntohs(*(option + 2));
                 if (max_msg_size < gSnoopDhcpMaxAgentOptionLen &&
-                    max_msg_size >= DHCP_MTU_MIN) max_len = ((u_int8_t *)packet) + max_msg_size;
+                    max_msg_size >= DHCP_MTU_MIN) {
+                    max_len = ((u_int8_t *)packet) + max_msg_size;
+                    if (end > max_len)
+                        end = max_len;
+                }
                 next_option = option + option[1] + 2;
-                if (next_option > max_len) {
+                if (next_option > end) {
                     bNext = 1;
                     bDHCP = 0;
                     length = 0;
@@ -472,8 +498,8 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
                     }
 
                     if (ptr != option) {
-                        memmove(ptr, option, option[1] + 2);
-                        ptr += option[1] + 2;
+                        memmove(ptr, option, next_option - option);
+                        ptr += next_option - option;
                         option = next_option;
                     } else {
                         option = ptr = next_option;
@@ -487,7 +513,7 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
 
                 if (!bDHCP) {
                     next_option = option + option[1] + 2;
-                    if (next_option > max_len) {
+                    if (next_option > end) {
                         bNext = 1;
                         bDHCP = 0;
                         length = 0;
@@ -509,14 +535,17 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
                         }
 
                         if (ptr != option) {
-                            memmove(ptr, option, option[1] + 2);
-                            ptr += option[1] + 2;
+                            memmove(ptr, option, next_option - option);
+                            ptr += next_option - option;
                             option = next_option;
                         } else {
                             option = ptr = next_option;
                         }
                     }
                 }
+
+                if (bNext || option + 1 >= end)
+                    break;
 
                 padding = NULL;
 
@@ -539,7 +568,7 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
             } else {
 			skip:
                 next_option = option + option[1] + 2;
-                if (next_option > max_len) {
+                if (next_option > end) {
                     bNext = 1;
                     bDHCP = 0;
                     length = 0;
@@ -561,8 +590,8 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
                     }
 
                     if (ptr != option) {
-                        memmove(ptr, option, option[1] + 2);
-                        ptr += option[1] + 2;
+                        memmove(ptr, option, next_option - option);
+                        ptr += next_option - option;
                         option = next_option;
                     } else {
                         option = ptr = next_option;
@@ -675,9 +704,9 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
             length = ptr - ((u_int8_t *)packet);
 
             if (length < BOOTP_MIN_LEN) {
-                length =  BOOTP_MIN_LEN;
-                rc = memset_s(ptr, length, DHO_PAD, length);
+                rc = memset_s(ptr, BOOTP_MIN_LEN - length, DHO_PAD, BOOTP_MIN_LEN - length);
 				ERR_CHK(rc);
+                length =  BOOTP_MIN_LEN;
             }
         }
 
@@ -1014,8 +1043,13 @@ static int snoop_removeRelayAgentOptions(struct dhcp_packet *packet, unsigned le
     //int  is_dhcp=0;
 
     u_int8_t *op = NULL, *nextop = NULL, *sp = NULL, *max = NULL, *end_pad = NULL;
+    u_int8_t *end = NULL;
+    unsigned olen;
 
-    max = ((u_int8_t *)packet) + gSnoopDhcpMaxAgentOptionLen;
+    /* length is the length of the IP packet, and the options end with it.
+       Removal only shrinks the message, so no limit below the packet end. */
+    end = ((u_int8_t *)packet) + (length - kSnoop_DHCP_Options_Start);
+    max = end;
 
     /* Commence processing after the cookie. */
     sp = op = &packet->options[4];
@@ -1029,6 +1063,8 @@ static int snoop_removeRelayAgentOptions(struct dhcp_packet *packet, unsigned le
     while (op < max) {
 
         snooper_dbg("*op: %d\n", *op);
+        if (*op != DHO_PAD && *op != DHO_END && op + 1 >= max)
+            return(0);
         switch (*op) {
 
         /* Skip padding... */
@@ -1061,9 +1097,12 @@ static int snoop_removeRelayAgentOptions(struct dhcp_packet *packet, unsigned le
              * should pay attention to it
              */
         case DHO_DHCP_MAX_MESSAGE_SIZE:
+            if (op + 4 > max)
+                return(0);
             mms = ntohs(*(op + 2));
             if (mms < gSnoopDhcpMaxAgentOptionLen &&
-                mms >= DHCP_MTU_MIN)
+                mms >= DHCP_MTU_MIN &&
+                ((u_int8_t *)packet) + mms < max)
                 max = ((u_int8_t *)packet) + mms;
             goto skip;
 
@@ -1081,7 +1120,7 @@ static int snoop_removeRelayAgentOptions(struct dhcp_packet *packet, unsigned le
 	    op = nextop;
 	    //>>zqiu: to fix the busy loop
 	   
-	    while (*op != DHO_END)
+	    while (op < max && *op != DHO_END)
 	    {
 		count++;
 		if(count>1024) {
@@ -1089,11 +1128,20 @@ static int snoop_removeRelayAgentOptions(struct dhcp_packet *packet, unsigned le
 			msg_debug("%s busyloop here\n", __func__);
 			break;
 		}
-		memmove(sp, op, op[1] + 2);
-                sp += op[1] + 2;
-                //op = op[1] + 2;
-		op += op[1] + 2;
+		if (*op == DHO_PAD) {
+			*sp++ = *op++;
+			continue;
+		}
+		if (op + 1 >= max || op + op[1] + 2 > max)
+			return(0);
+		/* memmove() may overwrite op[1], so take the length first. */
+		olen = op[1] + 2;
+		memmove(sp, op, olen);
+		sp += olen;
+		op += olen;
 	    }
+	    if (op >= max)
+		return(0);
 	    //<<
 	    *(sp) = DHO_END;
             length = length - l_iSkipBytes;
@@ -1113,8 +1161,8 @@ static int snoop_removeRelayAgentOptions(struct dhcp_packet *packet, unsigned le
             end_pad = NULL;
 
             if (sp != op) {
-                memmove(sp, op, op[1] + 2);
-                sp += op[1] + 2;
+                memmove(sp, op, nextop - op);
+                sp += nextop - op;
                 op = nextop;
             } else
                 op = sp = nextop;
@@ -1170,6 +1218,12 @@ static int snoop_packetHandler(struct nfq_q_handle * myQueue, struct nfgenmsg *m
     // bootp starts at pktData[28] 
     if((len = nfq_get_payload(pkt, &pktData)) == -1)
             printf("%s:%d>  nfq_get_payload is failed \n", __FUNCTION__, __LINE__);
+
+    /* The handler reads the client MAC and the message type at fixed offsets. */
+    if (len <= kSnoop_DHCP_Option53_Offset) {
+        msg_debug("Packet of %d bytes is too short for DHCP, not changed\n", len);
+        return nfq_set_verdict(myQueue, queue_id, NF_ACCEPT, 0, NULL);
+    }
 		
 
     if(gSnoopDebugEnabled) {
