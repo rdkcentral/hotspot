@@ -381,6 +381,7 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
     int remote_id_len;
     unsigned option_length = 0;  /*RDKB-7435, CID-33355, init before use */
     char host_str[kSnooper_MaxHostNameLen] = {0};
+    size_t host_len;
     u_int8_t * option,*next_option;
 	errno_t rc = -1;
 
@@ -424,13 +425,14 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
 
                     /* Add the hostname to the client list */
                     if (*option == DHO_HOST_NAME) {
-						rc = memcpy_s(host_str, sizeof(host_str), &option[2], option[1]);
+						host_len = option[1] < sizeof(host_str) ? option[1] : sizeof(host_str) - 1;
+						rc = memcpy_s(host_str, sizeof(host_str), &option[2], host_len);
                         if(rc != EOK)
                         {
                           ERR_CHK(rc);
                           return 0;
                         }
-                        host_str[option[1]] = '\0';
+                        host_str[host_len] = '\0';
 
                         snooper_dbg("host_str: %s\n", host_str);
                         snoop_AddClientListHostname(host_str, gRemote_id, queue_number);
@@ -459,13 +461,14 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
 
                     /* Add the hostname to the client list */
                     if (*option == DHO_HOST_NAME) {
-						rc = memcpy_s(host_str, sizeof(host_str), &option[2], option[1]);
+						host_len = option[1] < sizeof(host_str) ? option[1] : sizeof(host_str) - 1;
+						rc = memcpy_s(host_str, sizeof(host_str), &option[2], host_len);
                         if(rc != EOK)
                         {
                           ERR_CHK(rc);
                           return 0;
                         }
-                        host_str[option[1]] = '\0';
+                        host_str[host_len] = '\0';
 
                         snooper_dbg("host_str: %s\n", host_str);
                         snoop_AddClientListHostname(host_str, gRemote_id, queue_number);
@@ -496,13 +499,14 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
 
                         /* Add the hostname to the client list */
                         if (*option == DHO_HOST_NAME) {
-							rc = memcpy_s(host_str, sizeof(host_str), &option[2], option[1]);
+							host_len = option[1] < sizeof(host_str) ? option[1] : sizeof(host_str) - 1;
+							rc = memcpy_s(host_str, sizeof(host_str), &option[2], host_len);
                             if(rc != EOK)
                             {
                                ERR_CHK(rc);
                                return 0;
                             }
-                            host_str[option[1]] = '\0';
+                            host_str[host_len] = '\0';
 
                             snooper_dbg("host_str: %s\n", host_str);
                             snoop_AddClientListHostname(host_str, gRemote_id, queue_number);
@@ -548,13 +552,14 @@ static int snoop_addRelayAgentOptions(struct dhcp_packet *packet, unsigned lengt
 
                     /* Add the hostname to the client list */
                     if (*option == DHO_HOST_NAME) {
-						rc = memcpy_s(host_str, sizeof(host_str), &option[2], option[1]);
+						host_len = option[1] < sizeof(host_str) ? option[1] : sizeof(host_str) - 1;
+						rc = memcpy_s(host_str, sizeof(host_str), &option[2], host_len);
                         if(rc != EOK)
                         {
                           ERR_CHK(rc);
                           return 0;
                         }
-                        host_str[option[1]] = '\0';
+                        host_str[host_len] = '\0';
 
                         snooper_dbg("host_str: %s\n", host_str);
                         snoop_AddClientListHostname(host_str, gRemote_id, queue_number);
