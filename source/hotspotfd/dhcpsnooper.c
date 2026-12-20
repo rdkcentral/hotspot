@@ -226,6 +226,33 @@ dhcp_client_state_t* get_client_state(const char *mac)
     return &new_node->state;
 }
 
+/* Find the state of a client, and create none. */
+static dhcp_client_state_t *find_client_state(const char *mac)
+{
+    client_node_t *cur;
+
+    for (cur = client_list; cur != NULL; cur = cur->next) {
+        if (strcmp(cur->mac, mac) == 0)
+            return &cur->state;
+    }
+    return NULL;
+}
+
+/*
+ * A client message speaks for the client in its chaddr only when the frame
+ * came from that client. NFQUEUE gives the source address of the frame on
+ * the bridge; a hook with no link layer gives none, and then the chaddr is
+ * all there is.
+ */
+static bool snoop_chaddrIsSender(struct nfq_data *pkt, const unsigned char *chaddr)
+{
+    struct nfqnl_msg_packet_hw *hw = nfq_get_packet_hw(pkt);
+
+    if (hw == NULL)
+        return true;
+    return ntohs(hw->hw_addrlen) == 6 && memcmp(hw->hw_addr, chaddr, 6) == 0;
+}
+
 // Remove client node from the linked list by MAC address
 void remove_client_state(const char *mac) 
 {
@@ -1221,14 +1248,32 @@ static int snoop_packetHandler(struct nfq_q_handle * myQueue, struct nfgenmsg *m
     char mac_str[18];
     snprintf(mac_str, sizeof(mac_str), "%02x:%02x:%02x:%02x:%02x:%02x", 
                 pktData[56], pktData[57], pktData[58], pktData[59], pktData[60], pktData[61]);
-    dhcp_client_state_t *state = get_client_state(mac_str);
-    if (!state)
-    {
-        msg_debug("Failed to create client state for MAC %s\n", mac_str);
+    unsigned char msg_type = pktData[kSnoop_DHCP_Option53_Offset];
+    bool client_msg = msg_type == kSnoop_DHCP_Discover || msg_type == kSnoop_DHCP_Request ||
+                      msg_type == kSnoop_DHCP_Decline || msg_type == kSnoop_DHCP_Release ||
+                      msg_type == kSnoop_DHCP_Inform;
+    dhcp_client_state_t *state;
+
+    /*
+     * The state decides whether OneWifi disconnects the client in chaddr.
+     * Only that client may start it or let its timer expire, and an Offer
+     * or an Ack only updates it.
+     */
+    if (client_msg && !snoop_chaddrIsSender(pkt, &pktData[56])) {
+        msg_debug("chaddr %s is not the sender of the frame, no client state\n", mac_str);
+        state = NULL;
+    } else if (client_msg) {
+        state = get_client_state(mac_str);
+        if (!state)
+            msg_debug("Failed to create client state for MAC %s\n", mac_str);
+    } else if (msg_type == kSnoop_DHCP_Offer || msg_type == kSnoop_DHCP_ACK) {
+        state = find_client_state(mac_str);
+    } else {
+        state = NULL;
     }
 
     // Check if the timer has exceeded 3 seconds
-    if (state != NULL && state->timer_running) 
+    if (client_msg && state != NULL && state->timer_running) 
     {    
         long elapsed_time = calculate_elapsed_time(state->dhcp_timer_start);
         if (elapsed_time >= 3000) 
