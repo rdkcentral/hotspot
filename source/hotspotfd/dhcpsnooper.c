@@ -1688,8 +1688,14 @@ void *dhcp_snooper_init(void *data)
 	CcspTraceInfo(("dhcp_snooper thread inited\n"));
     snoop_log();
 
-    while ((res = recv(fd, buf, sizeof(buf), 0)) && res >= 0) 
+    while ((res = recv(fd, buf, sizeof(buf), 0)) != 0)
 	{
+        if (res < 0) {
+            /* The kernel dropped packets that did not fit the socket. */
+            if (errno == ENOBUFS || errno == EINTR)
+                continue;
+            break;
+        }
         msg_debug("Call nfq_handle_packet\n");
         nfq_handle_packet(nfqHandle, buf, res);
     }
