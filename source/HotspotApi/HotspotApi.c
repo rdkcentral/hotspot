@@ -44,6 +44,7 @@ char     gPriEndptIP[SIZE_OF_IP] = {0};
 char     gSecEndptIP[SIZE_OF_IP] = {0};
 bool     gXfinityEnable = false;
 int      vlanIdList[MAX_VAP];
+bool     gRepurposed2gVapActive = false;
 
 static pErr execRetVal = NULL;
 extern vlanSyncData_s gVlanSyncData[];
@@ -940,6 +941,33 @@ bool get_ssid_enable(int ssidIdx)
     return retVal;
 }
 
+/**
+ * @brief Tells whether SSID.9 is currently repurposed as an additional private VAP
+ *
+ * @details Mirrors the OneWiFi owned Device.WiFi.Repurposed2GVap.Status parameter.
+ *          The value is seeded once at startup and kept up to date by the rbus
+ *          event handler in hotspotfd. While it is true, hotspot_secure_2g belongs
+ *          to the private network and must not be served as a secure hotspot.
+ *
+ * @return true when the VAP is repurposed, false otherwise. The value stays false
+ *         while OneWiFi is not reachable, so the legacy hotspot behaviour is kept.
+ */
+bool is_repurposed_2g_vap_active(void)
+{
+    return gRepurposed2gVapActive;
+}
+
+/**
+ * @brief Stores the repurposed VAP state without acting on it
+ *
+ * @param[in] status  Current value of Device.WiFi.Repurposed2GVap.Status
+ */
+void set_repurposed_2g_vap_status(bool status)
+{
+    CcspTraceInfo(("HOTSPOT_LIB : %s = %s\n", REPURPOSED_2G_VAP_STATUS, status ? "true" : "false"));
+    gRepurposed2gVapActive = status;
+}
+
 int
 PsmGet(const char *param, char *value, int size)
 {
@@ -1068,6 +1096,134 @@ int compareTunnelConfig(){
 
 }
 
+/**
+ * @brief Returns the VLAN ID currently configured for hotspot_secure_2g
+ *
+ * @details Prefers the value of the last applied tunnel configuration and falls back
+ *          to the stored configuration, which survives a restart of this component.
+ *          Both the restore and the downgrade path use the same source, so no PSM
+ *          record is involved.
+ *
+ * @return The VLAN ID, or 0 when it is not known.
+ */
+static int get_secure_2g_vlan(void)
+{
+    if(vlanIdList[VLAN_INDEX_2] > 0){
+        return vlanIdList[VLAN_INDEX_2];
+    }
+    return jansson_get_repurposed_vap_vlan();
+}
+
+/**
+ * @brief Takes the hotspot_secure_2g network down because the VAP got repurposed
+ *
+ * @details Removes the GRE VLAN interface and, when present, the VAP interface from
+ *          the hotspot bridge, brings the bridge down and drops its DHCP snooping
+ *          rule. The bridge itself is kept (RDKB-66227), and neither the stored
+ *          tunnel configuration nor the PSM entries are modified.
+ */
+static void teardown_repurposed_2g_vap(void)
+{
+    char cmdBuf[256] = {0};
+    char param[40] = {0};
+    char rule_key[64] = {0};
+    const char *bridgeName = gVlanSyncData[VLAN_INDEX_2].bridgeName;
+    const char *vapInterface = gVlanSyncData[VLAN_INDEX_2].vapInterface;
+    int vlan = get_secure_2g_vlan();
+
+    CcspTraceInfo(("HOTSPOT_LIB : Entering %s for bridge %s\n", __FUNCTION__, bridgeName));
+
+    if(0 == gSyseventfd){
+        if(1 == gre_sysevent_syscfg_init()){
+            CcspTraceError(("HOTSPOT_LIB : Sysevent failed in %s\n", __FUNCTION__));
+        }
+    }
+
+    if(vlan > 0){
+        snprintf(cmdBuf, sizeof(cmdBuf), "brctl delif %s %s.%d", bridgeName, GRE_IFNAME, vlan);
+        sys_execute_cmd(cmdBuf);
+    }
+    else{
+        CcspTraceError(("HOTSPOT_LIB : %s VLAN for %s is unknown\n", __FUNCTION__, VAP_NAME_8));
+    }
+
+    //The VAP may already have been moved to the private bridge by OneWiFi
+    if((NULL != vapInterface) && (0 != strcmp(vapInterface, "NULL"))){
+        snprintf(cmdBuf, sizeof(cmdBuf), "brctl delif %s %s", bridgeName, vapInterface);
+        sys_execute_cmd(cmdBuf);
+    }
+
+    //RDKB-66227 : bring the bridge down but never delete it, EAPD relies on it
+    snprintf(cmdBuf, sizeof(cmdBuf), "ifconfig %s down", bridgeName);
+    sys_execute_cmd(cmdBuf);
+
+    snprintf(param, sizeof(param), "gre_1_%s_snoop_rule", bridgeName);
+    if((0 == sysevent_get(gSyseventfd, gSysevent_token, param, rule_key, sizeof(rule_key))) && ('\0' != rule_key[0])){
+        sysevent_set(gSyseventfd, gSysevent_token, rule_key, "", 0);
+        sysevent_set(gSyseventfd, gSysevent_token, param, "", 0);
+        firewall_restart();
+        CcspTraceInfo(("HOTSPOT_LIB : %s removed snoop rule %s\n", __FUNCTION__, param));
+    }
+    else{
+        CcspTraceInfo(("HOTSPOT_LIB : %s no snoop rule to remove for %s\n", __FUNCTION__, bridgeName));
+    }
+
+    vapBitMask &= ~gVlanSyncData[VLAN_INDEX_2].bitVal;
+}
+
+/**
+ * @brief Brings hotspot_secure_2g back after the VAP stopped being repurposed
+ *
+ * @details Re-applies the stored tunnel configuration for this VAP only. The bridge
+ *          is brought up and the GRE VLAN interface and DHCP snooping rule are
+ *          re-created, provided the stored configuration has the VAP enabled and the
+ *          tunnel is up.
+ */
+static void restore_repurposed_2g_vap(void)
+{
+    CcspTraceInfo(("HOTSPOT_LIB : Entering %s\n", __FUNCTION__));
+
+    if(0 == gSyseventfd){
+        if(1 == gre_sysevent_syscfg_init()){
+            CcspTraceError(("HOTSPOT_LIB : Sysevent failed in %s\n", __FUNCTION__));
+        }
+    }
+
+    if(!jansson_restore_repurposed_vap()){
+        CcspTraceInfo(("HOTSPOT_LIB : %s nothing to restore for %s\n", __FUNCTION__, VAP_NAME_8));
+    }
+}
+
+/**
+ * @brief Acts on a change of Device.WiFi.Repurposed2GVap.Status
+ *
+ * @details Called from the rbus event handler. Applies the hotspot side of the
+ *          transition at runtime, so that no reboot, WAN failover or new blob is
+ *          needed. The stored tunnel configuration is never modified.
+ *
+ * @param[in] status  New value of the parameter
+ *
+ * @return 0 always, so that the caller can keep servicing events.
+ */
+int handle_repurposed_2g_vap_status(bool status)
+{
+    if(status == gRepurposed2gVapActive){
+        CcspTraceInfo(("HOTSPOT_LIB : %s already %s, nothing to do\n",
+                        REPURPOSED_2G_VAP_STATUS, status ? "true" : "false"));
+        return 0;
+    }
+
+    set_repurposed_2g_vap_status(status);
+
+    if(status){
+        teardown_repurposed_2g_vap();
+    }
+    else{
+        restore_repurposed_2g_vap();
+    }
+    return 0;
+}
+
 pErr setHotspot(void* const network){
 
      //greTunnelData_s *pGreTunnelData = NULL;
@@ -1192,19 +1348,29 @@ pErr setHotspot(void* const network){
 
          for(index = 0; index < pGreTunnelData->entries->table_param->entries_count; index++){
               if(true == pGreTunnelData->entries->table_param->entries[index].enable){
-                       vapBitMask |=  gVlanSyncData[index].bitVal;
-
+                       int vapIndex = getHotspotVapIndex(pGreTunnelData->entries->table_param->entries[index].vap_name);
+                       if(vapIndex < 0){
+                            continue;
+                       }
                        vlanid = pGreTunnelData->entries->table_param->entries[index].wan_vlan;
+                       //The blob is stored as received, but a repurposed VAP is not brought up
+                       if(is_repurposed_2g_vap_active() && (VLAN_INDEX_2 == vapIndex)){
+                            CcspTraceInfo(("HOTSPOT_LIB : %s is repurposed as private VAP, storing its config without applying it\n", VAP_NAME_8));
+                            vlanIdList[vapIndex] = vlanid;
+                            continue;
+                       }
+                       vapBitMask |=  gVlanSyncData[vapIndex].bitVal;
+
 //For now keeping it as 200 similar to AC. but this needs to be tweaked or 
 //after discussing since l2sd0.xxx may get created in XB3 overlapping the 112,113,1060 vlans
 //for the pods.
 //check for the return , if some bridges fails, we must return failure
 //else wifi will proceed with creating the vap but actually bridges doesnt 
 //exists
-                       vlanIdList[index] = vlanid;
+                       vlanIdList[vapIndex] = vlanid;
                    if ((paramsChanged & (VLAN_CHANGE_BASE << (index + 1))) || (epChanged)){
                        configHotspotBridgeVlan(pGreTunnelData->entries->table_param->entries[index].vap_name, vlanid);
-                       retValue = update_bridge_config( getHotspotVapIndex(pGreTunnelData->entries->table_param->entries[index].vap_name));
+                       retValue = update_bridge_config(vapIndex);
                    }
                    else{
                        continue;
@@ -1316,7 +1482,11 @@ void populate_old_params_to_structure(){
     oldTunnelData.primaryEP[sizeof(oldTunnelData.primaryEP)-1] = '\0';
     strncpy(oldTunnelData.secondaryEP, tempTunnelData->entries->gre_sec_endpoint, sizeof(oldTunnelData.secondaryEP)-1);
     oldTunnelData.secondaryEP[sizeof(oldTunnelData.secondaryEP)-1] = '\0';
-    for(int i =0; i<MAX_VAP; i++){
+    size_t count = tempTunnelData->entries->table_param->entries_count;
+    if(count > (size_t)MAX_VAP){
+        count = (size_t)MAX_VAP;
+    }
+    for(size_t i =0; i<count; i++){
         oldTunnelData.Vlans[i] = tempTunnelData->entries->table_param->entries[i].wan_vlan;
     }
     oldTunnelData.isFirst = false;

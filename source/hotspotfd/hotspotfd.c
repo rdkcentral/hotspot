@@ -124,6 +124,8 @@ STATIC char ssid_reset_mask = 0x0;
 #ifdef WIFI_HAL_VERSION_3
 #define RADIOVAL 2
 #endif
+//Position of the secure 2.4GHz hotspot (Device.WiFi.SSID.9) in the hotspot SSID lists
+#define HOTSPOT_SECURE_2G_IDX 2
 struct packet {
     struct icmphdr hdr;
     char msg[PACKETSIZE-sizeof(struct icmphdr)];
@@ -198,6 +200,7 @@ static rbusError_t rbus_disassocEventSubHandler(rbusHandle_t handle, rbusEventSu
 rbusHandle_t disassoc_rbus_handle;
 
 STATIC pthread_t dhcp_snooper_tid;
+STATIC pthread_t repurposed_vap_tid;
 
 char TunnelStatus[8] = {0};
 
@@ -454,8 +457,14 @@ STATIC bool set_validatessid() {
     int i = 0;
     char enabled_ssids[32] = {0};
     FILE *ssid_fp = NULL;
+    bool repurposed = is_repurposed_2g_vap_active();
     for (i = 0; i < SSIDVAL; i++)
     {
+       if(repurposed && (i == HOTSPOT_SECURE_2G_IDX))
+       {
+           CcspTraceInfo(("SSID %s is repurposed as private VAP, not driven as hotspot\n", hotspot_ssids[i]));
+           continue;
+       }
        if(ssid_reset_mask & (1<<i))
        {
            if (strcat_s(enabled_ssids, sizeof(enabled_ssids), hotspot_ssids[i]) != 0) {
@@ -506,6 +515,8 @@ STATIC bool set_validatessid() {
     char* faultParam      = NULL;
     int   ret             = 0; 
     int i = 0;
+    int param_count = 0;
+    bool repurposed = is_repurposed_2g_vap_active();
 #ifdef WIFI_HAL_VERSION_3
     const char radio1[]="Device.WiFi.Radio.1.X_CISCO_COM_ApplySetting";
     const char radio2[]="Device.WiFi.Radio.2.X_CISCO_COM_ApplySetting";
@@ -521,18 +532,24 @@ STATIC bool set_validatessid() {
   
     for (i = 0; i < SSIDVAL; i++)
     {
-       param_val[i].parameterName = (char*)paramNames[i];
+       if(repurposed && (i == HOTSPOT_SECURE_2G_IDX))
+       {
+           CcspTraceInfo(("SSID is repurposed as private VAP, skipping the parameter  = %s\n", paramNames[i]));
+           continue;
+       }
+       param_val[param_count].parameterName = (char*)paramNames[i];
        if(ssid_reset_mask & (1<<i))
        {   
-           param_val[i].parameterValue=AnscCloneString("true");
+           param_val[param_count].parameterValue=AnscCloneString("true");
            CcspTraceInfo(("Enabling ssid for the parameter  = %s\n", paramNames[i]));
        }   
        else
        {
-           param_val[i].parameterValue=AnscCloneString("false");
+           param_val[param_count].parameterValue=AnscCloneString("false");
            CcspTraceInfo(("Disabling ssid for the parameter  = %s\n", paramNames[i]));
        }   
-       param_val[i].type = ccsp_boolean;
+       param_val[param_count].type = ccsp_boolean;
+       param_count++;
     }
 
     ret = CcspBaseIf_setParameterValues(
@@ -542,7 +559,7 @@ STATIC bool set_validatessid() {
             0,
             0,   
             param_val,
-            PARAM_COUNT_,
+            param_count,
             TRUE,
             &faultParam
             );   
@@ -661,8 +678,14 @@ STATIC bool get_validate_ssid()
 #else
       CcspTraceInfo(("Retrieving previous ssid info ssid 5 = %s ssid 6 = %s ssid 9 = %s ssid 10 = %s\n",valStructs[0]->parameterValue,valStructs[1]->parameterValue, valStructs[2]->parameterValue,valStructs[3]->parameterValue));
 #endif
+      bool repurposed = is_repurposed_2g_vap_active();
       for(i = 0; i < SSIDVAL; i++)
       {
+           if(repurposed && (i == HOTSPOT_SECURE_2G_IDX))
+           {
+               CcspTraceInfo(("SSID 9 is repurposed as private VAP, not saved as hotspot SSID\n"));
+               continue;
+           }
            if (0 == strncmp("true", valStructs[i]->parameterValue, 4))
            {
                ssid_reset_mask |= (1<<i);
@@ -2044,6 +2067,97 @@ void  *handle_rbusSubscribe() {
 }
 #endif
 
+////////////////////////////////////////////////////////////////////////////////
+/// \brief Repurposed2gVapEventHandler
+///
+///  Handles a value change of the OneWiFi owned
+///  Device.WiFi.Repurposed2GVap.Status parameter and lets the hotspot library
+///  apply the transition at runtime.
+///
+////////////////////////////////////////////////////////////////////////////////
+STATIC void Repurposed2gVapEventHandler(
+    rbusHandle_t rbus_handle,
+    rbusEvent_t const* event,
+    rbusEventSubscription_t* subscription)
+{
+    (void)rbus_handle;
+    (void)subscription;
+    rbusValue_t valBuff = NULL;
+    bool status = false;
+
+    valBuff = rbusObject_GetValue(event->data, "value");
+    if(!valBuff)
+    {
+        valBuff = rbusObject_GetValue(event->data, NULL);
+    }
+    if(!valBuff)
+    {
+        CcspTraceError(("%s : %s event carries no value\n", __FUNCTION__, event->name));
+        return;
+    }
+
+    if(RBUS_BOOLEAN == rbusValue_GetType(valBuff))
+    {
+        status = rbusValue_GetBoolean(valBuff);
+    }
+    else
+    {
+        const char *newValue = rbusValue_GetString(valBuff, NULL);
+        status = (newValue && (0 == strcmp(newValue, "true")));
+    }
+
+    CcspTraceInfo(("%s : %s changed to %s\n", __FUNCTION__, event->name, status ? "true" : "false"));
+    handle_repurposed_2g_vap_status(status);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// \brief handle_repurposed2gVapSubscribe
+///
+///  Subscribes to Device.WiFi.Repurposed2GVap.Status and seeds the current value
+///  right after subscribing, which covers the case where OneWiFi applied the
+///  change before this process started. While OneWiFi is not up the status stays
+///  false and the first event corrects it.
+///
+////////////////////////////////////////////////////////////////////////////////
+STATIC void *handle_repurposed2gVapSubscribe()
+{
+    int ret = RBUS_ERROR_SUCCESS;
+    int retry_count = 0;
+    rbusValue_t value = NULL;
+
+    while (retry_count < 10) {
+        ret = rbusEvent_Subscribe(handle, REPURPOSED_2G_VAP_STATUS, Repurposed2gVapEventHandler, NULL, 0);
+        if(ret == RBUS_ERROR_SUCCESS)
+        {
+            CcspTraceInfo(("%s : rbusEvent_Subscribe success for %s\n", __FUNCTION__, REPURPOSED_2G_VAP_STATUS));
+            break;
+        }
+        CcspTraceError(("%s : rbusEvent_Subscribe failed for %s: %d. Retrying...\n", __FUNCTION__, REPURPOSED_2G_VAP_STATUS, ret));
+        retry_count++;
+        sleep(5);
+    }
+
+    if(ret != RBUS_ERROR_SUCCESS)
+    {
+        CcspTraceError(("%s : rbusEvent_Subscribe failed for %s, keeping hotspot behaviour\n", __FUNCTION__, REPURPOSED_2G_VAP_STATUS));
+        return NULL;
+    }
+
+    //OneWiFi may have applied the change before this process came up
+    ret = rbus_get(handle, REPURPOSED_2G_VAP_STATUS, &value);
+    if((ret == RBUS_ERROR_SUCCESS) && (value != NULL))
+    {
+        handle_repurposed_2g_vap_status(RBUS_BOOLEAN == rbusValue_GetType(value) ? rbusValue_GetBoolean(value) : false);
+        rbusValue_Release(value);
+    }
+    else
+    {
+        CcspTraceError(("%s : rbus_get failed for %s: %d. Treating it as false\n", __FUNCTION__, REPURPOSED_2G_VAP_STATUS, ret));
+    }
+
+    return NULL;
+}
+
 //Initialize rbus for Dissociation of private client parameter
 rbusError_t hotspotDisassocClientRbusInit()
 {
@@ -2148,6 +2262,7 @@ void hotspot_start()
     else{
         CcspTraceInfo(("Device.X_COMCAST-COM_GRE.Tunnel.1.TunnelStatus is registered in rbus"));
     }
+    pthread_create(&repurposed_vap_tid, NULL, handle_repurposed2gVapSubscribe, NULL);
 #ifdef WAN_FAILOVER_SUPPORTED
     pthread_create(&rbus_tid, NULL, handle_rbusSubscribe, NULL);
 #endif

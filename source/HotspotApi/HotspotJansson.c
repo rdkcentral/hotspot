@@ -78,6 +78,125 @@ bool checking_recovery_janson(json_t *json_tun_root) {
     return 1;
 }
 
+/**
+ * @brief Reads the stored tunnel configuration of hotspot_secure_2g
+ *
+ * @details The stored configuration is only read, never rewritten. It is the same
+ *          source the restore and the downgrade path use, so that the hotspot side
+ *          of the repurposed VAP never depends on PSM.
+ *
+ * @param[out] wan_vlan     VLAN ID stored for this VAP
+ * @param[out] vap_enabled  Whether this VAP is enabled in the stored configuration
+ * @param[out] gre_enabled  Whether the tunnel is enabled in the stored configuration
+ *
+ * @return true when the entry was found, false otherwise.
+ */
+static bool jansson_get_repurposed_vap_entry(int *wan_vlan, bool *vap_enabled, bool *gre_enabled) {
+
+    int count = 0;
+    int i = 0;
+    bool found = false;
+    json_t *json_tun_root = NULL;
+    json_t *ecount = NULL;
+    json_t *jgre_enable = NULL;
+    json_t *json_tun = NULL;
+    json_t *json_vap_name = NULL;
+    json_t *json_wan_vlan = NULL;
+    json_t *json_vap_enable = NULL;
+
+    *wan_vlan = 0;
+    *vap_enabled = false;
+    *gre_enabled = false;
+
+    json_tun_root = json_load_file(N_HOTSPOT_JSON, 0, NULL);
+    if (!json_tun_root) {
+        CcspTraceInfo(("HOTSPOT_LIB : Unable to load hotspot json...%s\n", __FUNCTION__));
+        return false;
+    }
+
+    jgre_enable = json_object_get(json_tun_root, J_GRE_ENABLE);
+    if (jgre_enable && json_is_boolean(jgre_enable)) {
+        *gre_enabled = json_boolean_value(jgre_enable);
+    }
+
+    ecount = json_object_get(json_tun_root, J_GRE_ENT_COUNT);
+    if (ecount && json_is_integer(ecount)) {
+        count = json_integer_value(ecount);
+    }
+
+    json_tun = json_object_get(json_tun_root, J_GRE_TUNNEL_NET);
+    json_vap_name = json_object_get(json_tun, J_GRE_VAP_NAME);
+    json_wan_vlan = json_object_get(json_tun, J_GRE_WAN_VLAN);
+    json_vap_enable = json_object_get(json_tun, J_GRE_VAP_ENABLE);
+
+    if (json_is_array(json_vap_name) && json_is_array(json_wan_vlan) && json_is_array(json_vap_enable)) {
+        for (i = 0; i < count; i++) {
+            const char *name = json_string_value(json_array_get(json_vap_name, i));
+
+            if (!(name && (0 == strcmp(name, VAP_NAME_8)))) {
+                continue;
+            }
+            *wan_vlan = json_integer_value(json_array_get(json_wan_vlan, i));
+            *vap_enabled = (json_boolean_value(json_array_get(json_vap_enable, i)) == 1);
+            found = true;
+            break;
+        }
+    }
+
+    json_decref(json_tun_root);
+    return found;
+}
+
+/**
+ * @brief Returns the VLAN ID stored for hotspot_secure_2g
+ *
+ * @return The VLAN ID, or 0 when the stored configuration does not carry this VAP.
+ */
+int jansson_get_repurposed_vap_vlan() {
+
+    int wan_vlan = 0;
+    bool vap_enabled = false;
+    bool gre_enabled = false;
+
+    jansson_get_repurposed_vap_entry(&wan_vlan, &vap_enabled, &gre_enabled);
+    return wan_vlan;
+}
+
+/**
+ * @brief Re-applies the stored tunnel configuration of hotspot_secure_2g only
+ *
+ * @details Called when the VAP stops being repurposed. The VAP is brought back only
+ *          when the tunnel is enabled in the stored configuration and this VAP is
+ *          enabled in it. The stored configuration is never rewritten.
+ *
+ * @return true when the VAP was restored, false when there was nothing to restore.
+ */
+bool jansson_restore_repurposed_vap() {
+
+    int wan_vlan = 0;
+    bool vap_enabled = false;
+    bool gre_enabled = false;
+
+    CcspTraceInfo(("HOTSPOT_LIB : Entering %s\n", __FUNCTION__));
+
+    if (!jansson_get_repurposed_vap_entry(&wan_vlan, &vap_enabled, &gre_enabled)) {
+        return false;
+    }
+    if (!gre_enabled) {
+        CcspTraceInfo(("HOTSPOT_LIB : %s tunnel is not enabled in the stored config\n", __FUNCTION__));
+        return false;
+    }
+    if (!vap_enabled) {
+        CcspTraceInfo(("HOTSPOT_LIB : %s is disabled in the stored config\n", VAP_NAME_8));
+        return false;
+    }
+
+    CcspTraceInfo(("HOTSPOT_LIB : restoring %s from the stored config\n", VAP_NAME_8));
+    vapBitMask |= gVlanSyncData[VLAN_INDEX_2].bitVal;
+    rollback_vapBridge(VAP_NAME_8, wan_vlan);
+    return true;
+}
+
 bool jansson_rollback_tunnel_info() {
 
     char priEndIp[SIZE_OF_IP] = {0};
@@ -168,15 +287,25 @@ bool jansson_rollback_tunnel_info() {
     json_t *jsonVapID = NULL;
 
     if(json_is_array(json_vap_name) && json_is_array(json_wan_vlan) && json_is_array(json_vap_enable)){
+        bool repurposed = is_repurposed_2g_vap_active();
         CcspTraceInfo(("HOTSPOT_LIB : file load EP in array json \n"));
         for(i = 0; i < count; i++){
              jsonVapName = json_array_get(json_vap_name, i);
              const char *name = json_string_value(jsonVapName);
+             int vapIndex = -1;
+
+             if(repurposed && name && (0 == strcmp(name, VAP_NAME_8))){
+                  CcspTraceInfo(("HOTSPOT_LIB : %s is repurposed as private VAP, not restoring it\n", VAP_NAME_8));
+                  continue;
+             }
 
              jsonVapenable = json_array_get(json_vap_enable, i);
              if (json_boolean_value(jsonVapenable) == 1) {
                   CcspTraceInfo(("HOTSPOT_LIB : file load EP in array json enable === %s \n", name));
-                  vapBitMask |=  gVlanSyncData[i].bitVal;
+                  vapIndex = getHotspotVapIndex((char *)name);
+                  if(vapIndex >= 0){
+                      vapBitMask |=  gVlanSyncData[vapIndex].bitVal;
+                  }
                   jsonVapID = json_array_get(json_wan_vlan, i);
                   rollback_vapBridge(name, json_integer_value(jsonVapID));
              }

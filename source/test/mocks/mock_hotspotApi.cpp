@@ -54,3 +54,27 @@ extern "C" int hotspot_wan_failover(bool remote_wan_enabled) {
     }
     return g_hotspotApiMock->hotspot_wan_failover(remote_wan_enabled);
 }
+
+extern "C" bool is_repurposed_2g_vap_active() {
+    if (!g_hotspotApiMock)
+    {
+        return false;
+    }
+    return g_hotspotApiMock->is_repurposed_2g_vap_active();
+}
+
+extern "C" void set_repurposed_2g_vap_status(bool status) {
+    if (!g_hotspotApiMock)
+    {
+        return;
+    }
+    return g_hotspotApiMock->set_repurposed_2g_vap_status(status);
+}
+
+extern "C" int handle_repurposed_2g_vap_status(bool status) {
+    if (!g_hotspotApiMock)
+    {
+        return 0;
+    }
+    return g_hotspotApiMock->handle_repurposed_2g_vap_status(status);
+}

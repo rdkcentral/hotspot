@@ -27,6 +27,9 @@ public:
     virtual void recreate_tunnel() = 0;
     virtual int PsmGet(const char *param, char *value, int size) = 0;
     virtual int hotspot_wan_failover(bool) = 0;
+    virtual bool is_repurposed_2g_vap_active() = 0;
+    virtual void set_repurposed_2g_vap_status(bool) = 0;
+    virtual int handle_repurposed_2g_vap_status(bool) = 0;
 };
 
 class HotspotApiMock: public HotspotApiInterface {
@@ -36,4 +39,7 @@ public:
     MOCK_METHOD0(recreate_tunnel, void());
     MOCK_METHOD3(PsmGet, int(const char *param, char *value, int size));
     MOCK_METHOD1(hotspot_wan_failover, int(bool));
+    MOCK_METHOD0(is_repurposed_2g_vap_active, bool());
+    MOCK_METHOD1(set_repurposed_2g_vap_status, void(bool));
+    MOCK_METHOD1(handle_repurposed_2g_vap_status, int(bool));
 };

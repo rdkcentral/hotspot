@@ -560,6 +560,7 @@ TEST_F(HotspotFdTestFixture, set_validatessid_CASE1) {
 
     ssid_reset_mask = 0x0;
 
+    EXPECT_CALL(*g_hotspotApiMock, is_repurposed_2g_vap_active()).Times(1).WillOnce(Return(false));
     EXPECT_CALL(*g_anscWrapperApiMock, AnscCloneString(StrEq("false"))).Times(4).WillRepeatedly(Return(mockValue));
     EXPECT_CALL(*g_baseapiMock, CcspBaseIf_setParameterValues(_, _, StrEq(dstPath), _, _, _, _, _, _))
     .Times(1)
@@ -581,7 +582,32 @@ TEST_F(HotspotFdTestFixture, set_validatessid_CASE2) {
 
     ssid_reset_mask = 0xf;
 
+    EXPECT_CALL(*g_hotspotApiMock, is_repurposed_2g_vap_active()).Times(1).WillOnce(Return(false));
     EXPECT_CALL(*g_anscWrapperApiMock, AnscCloneString(StrEq("true"))).Times(4).WillRepeatedly(Return(mockValue));
+    EXPECT_CALL(*g_baseapiMock, CcspBaseIf_setParameterValues(_, _, StrEq(dstPath), _, _, _, _, _, _))
+    .Times(1)
+    .WillOnce(testing::DoAll(
+        testing::WithArg<8>([&](char** faultParam){
+        *faultParam = mockValue;
+        }),
+    Return(CCSP_SUCCESS)));
+
+    result = set_validatessid();
+
+    EXPECT_EQ(true, result);
+}
+
+//RDKB-67481 : SSID.9 is left alone while it is repurposed as a private VAP
+TEST_F(HotspotFdTestFixture, set_validatessid_repurposedVapSkipped) {
+    bool result;
+    char mockValue[] = "true";
+    char dstPath[64]="/com/cisco/spvtg/ccsp/wifi";
+
+    ssid_reset_mask = 0xf;
+
+    EXPECT_CALL(*g_hotspotApiMock, is_repurposed_2g_vap_active()).Times(1).WillOnce(Return(true));
+    //SSID.5, SSID.6 and SSID.10 only, SSID.9 is not set
+    EXPECT_CALL(*g_anscWrapperApiMock, AnscCloneString(StrEq("true"))).Times(3).WillRepeatedly(Return(mockValue));
     EXPECT_CALL(*g_baseapiMock, CcspBaseIf_setParameterValues(_, _, StrEq(dstPath), _, _, _, _, _, _))
     .Times(1)
     .WillOnce(testing::DoAll(
@@ -635,6 +661,7 @@ TEST_F(HotspotFdTestFixture, get_validate_ssid_SUCCESS) {
     }
 
     // Set expectations
+    EXPECT_CALL(*g_hotspotApiMock, is_repurposed_2g_vap_active()).Times(1).WillOnce(Return(false));
     EXPECT_CALL(*g_baseapiMock, CcspBaseIf_getParameterValues(_, _, StrEq(dstPath), _, _, _, _))
     .Times(1)
     .WillOnce(testing::DoAll(
@@ -647,6 +674,7 @@ TEST_F(HotspotFdTestFixture, get_validate_ssid_SUCCESS) {
 
     result = get_validate_ssid();
     EXPECT_EQ(true, result);
+    EXPECT_EQ(0x0f, ssid_reset_mask);
 
 cleanup:
     for (int i = 0; i < numParams; i++) {
@@ -655,6 +683,51 @@ cleanup:
             free(valStructs[i]->parameterValue);
             free(valStructs[i]);
         }
+    }
+    free(valStructs);
+}
+
+//RDKB-67481 : SSID.9 is not saved as a hotspot SSID while it is repurposed as a private VAP
+TEST_F(HotspotFdTestFixture, get_validate_ssid_repurposedVapSkipped) {
+    bool result;
+    char dstPath[64] = "/com/cisco/spvtg/ccsp/wifi";
+    const char *paramNames[] = {"ap5", "ap6", "ap9", "ap10"};
+    int numParams = sizeof(paramNames) / sizeof(paramNames[0]);
+
+    ssid_reset_mask = 0x0;
+
+    parameterValStruct_t **valStructs = (parameterValStruct_t **)malloc(numParams * sizeof(parameterValStruct_t *));
+    ASSERT_NE(nullptr, valStructs);
+
+    for (int i = 0; i < numParams; i++) {
+        valStructs[i] = (parameterValStruct_t *)malloc(sizeof(parameterValStruct_t));
+        ASSERT_NE(nullptr, valStructs[i]);
+        valStructs[i]->parameterName = strdup(paramNames[i]);
+        valStructs[i]->parameterValue = strdup("true");
+        valStructs[i]->type = ccsp_string;
+    }
+
+    EXPECT_CALL(*g_hotspotApiMock, is_repurposed_2g_vap_active()).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*g_baseapiMock, CcspBaseIf_getParameterValues(_, _, StrEq(dstPath), _, _, _, _))
+    .Times(1)
+    .WillOnce(testing::DoAll(
+        testing::Invoke([&](void*, const char*, char*, char**, int, int*, parameterValStruct_t*** outValStructs) {
+            *outValStructs = valStructs;
+        }),
+        Return(CCSP_Message_Bus_OK)
+    ));
+    EXPECT_CALL(*g_baseapiMock, free_parameterValStruct_t(_, _, _)).Times(1);
+
+    result = get_validate_ssid();
+
+    EXPECT_EQ(true, result);
+    //SSID.9 sits at bit 2 and must stay clear
+    EXPECT_EQ(0x0b, ssid_reset_mask);
+
+    for (int i = 0; i < numParams; i++) {
+        free(valStructs[i]->parameterName);
+        free(valStructs[i]->parameterValue);
+        free(valStructs[i]);
     }
     free(valStructs);
 }

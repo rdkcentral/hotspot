@@ -380,6 +380,73 @@ TEST_F(HotspotApiTestFixture, get_ssid_enable_false) {
     EXPECT_FALSE(retVal);
 }
 
+//RDKB-67481 : AC-1, the cached Device.WiFi.Repurposed2GVap.Status drives the behaviour
+TEST_F(HotspotApiTestFixture, set_repurposed_2g_vap_status) {
+    EXPECT_FALSE(is_repurposed_2g_vap_active());
+
+    set_repurposed_2g_vap_status(true);
+    EXPECT_TRUE(is_repurposed_2g_vap_active());
+
+    set_repurposed_2g_vap_status(false);
+    EXPECT_FALSE(is_repurposed_2g_vap_active());
+}
+
+//RDKB-67481 : AC-2, a repeated status does not touch the network
+TEST_F(HotspotApiTestFixture, handle_repurposed_2g_vap_status_noChange) {
+    set_repurposed_2g_vap_status(false);
+
+    EXPECT_CALL(*g_utilMock, system(_)).Times(0);
+    EXPECT_CALL(*g_syseventMock, sysevent_get(_, _, _, _, _)).Times(0);
+
+    EXPECT_EQ(0, handle_repurposed_2g_vap_status(false));
+    EXPECT_FALSE(is_repurposed_2g_vap_active());
+}
+
+//RDKB-67481 : AC-2, status true takes the secure 2.4GHz hotspot bridge down
+TEST_F(HotspotApiTestFixture, handle_repurposed_2g_vap_status_true) {
+    char rule_key[] = "fw_rule_1";
+
+    set_repurposed_2g_vap_status(false);
+    vlanIdList[VLAN_INDEX_2] = 105;
+    vapBitMask = gVlanSyncData[VLAN_INDEX_2].bitVal;
+
+    //brctl delif for the GRE VLAN, brctl delif for the VAP and ifconfig down
+    EXPECT_CALL(*g_utilMock, system(_)).Times(testing::AtLeast(2)).WillRepeatedly(Return(0));
+    //the bridge name is platform specific, so match the snoop rule reference loosely
+    EXPECT_CALL(*g_syseventMock, sysevent_get(_, _, testing::HasSubstr("_snoop_rule"), _, _))
+        .Times(1)
+        .WillOnce(testing::DoAll(
+            testing::WithArg<3>([&](char* outBuf){ strcpy(outBuf, rule_key); }),
+            Return(0)));
+    //clear the pooled rule, clear the reference and restart the firewall
+    EXPECT_CALL(*g_syseventMock, sysevent_set(_, _, _, _, _)).Times(testing::AtLeast(2)).WillRepeatedly(Return(0));
+
+    EXPECT_EQ(0, handle_repurposed_2g_vap_status(true));
+
+    EXPECT_TRUE(is_repurposed_2g_vap_active());
+    EXPECT_EQ(0, vapBitMask & gVlanSyncData[VLAN_INDEX_2].bitVal);
+
+    set_repurposed_2g_vap_status(false);
+    vlanIdList[VLAN_INDEX_2] = 0;
+    vapBitMask = 0x00;
+}
+
+//RDKB-67481 : AC-3, status false restores the VAP from the stored configuration
+TEST_F(HotspotApiTestFixture, handle_repurposed_2g_vap_status_false) {
+    json_t* nullObj = nullptr;
+
+    set_repurposed_2g_vap_status(true);
+
+    EXPECT_CALL(*g_syseventMock, sysevent_open(_, _, _, _, _)).WillRepeatedly(Return(0));
+    //nothing stored, so nothing is restored and no bridge is touched
+    EXPECT_CALL(*g_janssonMock, json_load_file(StrEq(N_HOTSPOT_JSON), 0, _)).Times(1).WillOnce(Return(nullObj));
+    EXPECT_CALL(*g_utilMock, system(_)).Times(0);
+
+    EXPECT_EQ(0, handle_repurposed_2g_vap_status(false));
+
+    EXPECT_FALSE(is_repurposed_2g_vap_active());
+}
+
 ACTION_P(SetPsmValueArg4, value)
 {
     *static_cast<char**>(arg4) = strdup(*value);
@@ -1404,6 +1471,125 @@ TEST_F(HotspotApiTestFixture, jansson_rollback_tunnel_info) {
     delete jsonVapName;
     delete jsonVapenable;
     delete jsonVapID;
+}
+
+//RDKB-67481 : a stored configuration for hotspot_secure_2g is not restored while repurposed
+TEST_F(HotspotApiTestFixture, jansson_rollback_tunnel_info_repurposedVapSkipped) {
+    json_t* nullObj = nullptr;
+    json_t* mock_json_tun_root = new json_t;
+    json_t* ecount = new json_t;
+    json_t* jpriEndpoint = new json_t;
+    json_t* jsecEndpoint = new json_t;
+    json_t* jdscp = new json_t;
+    json_t* jgre_enable = new json_t;
+    json_t* json_tun = new json_t;
+    json_t* json_vap_name = new json_t;
+    json_t* json_wan_vlan = new json_t;
+    json_t* json_vap_enable = new json_t;
+    json_t* jsonVapName = new json_t;
+
+    set_repurposed_2g_vap_status(true);
+
+    ecount->type = JSON_INTEGER;
+    jpriEndpoint->type = JSON_STRING;
+    jsecEndpoint->type = JSON_STRING;
+    jdscp->type = JSON_INTEGER;
+    jgre_enable->type = JSON_TRUE;
+    json_tun->type = JSON_OBJECT;
+    json_vap_name->type = JSON_ARRAY;
+    json_wan_vlan->type = JSON_ARRAY;
+    json_vap_enable->type = JSON_ARRAY;
+    jsonVapName->type = JSON_STRING;
+
+    mock_json_tun_root->refcount = 1;
+    ecount->refcount = 1;
+    jpriEndpoint->refcount = 1;
+    jsecEndpoint->refcount = 1;
+    jdscp->refcount = 1;
+    jgre_enable->refcount = 1;
+    json_tun->refcount = 1;
+    json_vap_name->refcount = 1;
+    json_wan_vlan->refcount = 1;
+    json_vap_enable->refcount = 1;
+    jsonVapName->refcount = 1;
+
+    //The repurposed VAP is skipped, so its enable flag and VLAN are never read
+    EXPECT_CALL(*g_janssonMock, json_array_get(json_vap_enable, 0)).Times(0);
+    EXPECT_CALL(*g_janssonMock, json_array_get(json_wan_vlan, 0)).Times(0);
+
+    {
+        testing::InSequence s;
+
+        EXPECT_CALL(*g_janssonMock, json_load_file(StrEq(N_HOTSPOT_JSON), 0, _))
+            .Times(1).WillOnce(Return(mock_json_tun_root));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_WRONG_SEC_EP_NAME)))
+            .Times(1).WillOnce(Return(nullObj));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_SEC_EP_NAME)))
+            .Times(1).WillOnce(Return(nullObj));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_DSCP)))
+            .Times(1).WillOnce(Return(nullObj));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_ENT_COUNT)))
+            .Times(1).WillOnce(Return(ecount));
+
+        EXPECT_CALL(*g_janssonMock, json_integer_value(ecount)).Times(1).WillOnce(Return(1));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_PRI_EP_NAME)))
+            .Times(1).WillOnce(Return(jpriEndpoint));
+
+        EXPECT_CALL(*g_janssonMock, json_string_value(jpriEndpoint)).Times(1).WillOnce(Return("192.168.1.1"));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_SEC_EP_NAME)))
+            .Times(1).WillOnce(Return(jsecEndpoint));
+
+        EXPECT_CALL(*g_janssonMock, json_string_value(jsecEndpoint)).Times(1).WillOnce(Return("0.0.0.0"));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_DSCP)))
+            .Times(1).WillOnce(Return(jdscp));
+
+        EXPECT_CALL(*g_janssonMock, json_integer_value(jdscp)).Times(1).WillOnce(Return(10));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_ENABLE)))
+            .Times(1).WillOnce(Return(jgre_enable));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(mock_json_tun_root, StrEq(J_GRE_TUNNEL_NET)))
+            .Times(1).WillOnce(Return(json_tun));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(json_tun, StrEq(J_GRE_VAP_NAME)))
+            .Times(1).WillOnce(Return(json_vap_name));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(json_tun, StrEq(J_GRE_WAN_VLAN)))
+            .Times(1).WillOnce(Return(json_wan_vlan));
+
+        EXPECT_CALL(*g_janssonMock, json_object_get(json_tun, StrEq(J_GRE_VAP_ENABLE)))
+            .Times(1).WillOnce(Return(json_vap_enable));
+
+        EXPECT_CALL(*g_janssonMock, json_array_get(json_vap_name, 0)).Times(1).WillOnce(Return(jsonVapName));
+        EXPECT_CALL(*g_janssonMock, json_string_value(jsonVapName)).Times(1).WillOnce(Return(VAP_NAME_8));
+        EXPECT_CALL(*g_janssonMock, json_delete(_)).Times(testing::AnyNumber());
+    }
+
+    EXPECT_CALL(*g_utilMock, system(_)).WillRepeatedly(Return(0));
+    EXPECT_CALL(*g_syseventMock, sysevent_open(_, _, _, _, _)).Times(1).WillOnce(Return(0));
+
+    bool result = jansson_rollback_tunnel_info();
+
+    EXPECT_TRUE(result);
+
+    set_repurposed_2g_vap_status(false);
+    delete ecount;
+    delete jpriEndpoint;
+    delete jsecEndpoint;
+    delete jdscp;
+    delete jgre_enable;
+    delete json_tun;
+    delete json_vap_name;
+    delete json_wan_vlan;
+    delete json_vap_enable;
+    delete jsonVapName;
 }
 
 TEST_F(HotspotApiTestFixture, jansson_store_tunnel_info_CASE_1) {

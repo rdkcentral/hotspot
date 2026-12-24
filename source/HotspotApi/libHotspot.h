@@ -80,6 +80,9 @@
 #endif
 
 #define WEB_CONF_ENABLE         "eRT.com.cisco.spvtg.ccsp.webpa.WebConfigRfcEnable"
+
+//OneWiFi owned parameter reporting whether SSID.9 is repurposed as a private VAP
+#define REPURPOSED_2G_VAP_STATUS "Device.WiFi.Repurposed2GVap.Status"
      
 #define END_POINT_IP 40
 #define VAP_NAME     30
@@ -162,6 +165,11 @@ char* getIpv6Address();
 int create_tunnel(char *gre_primary_endpoint);
 int hotspot_sysevent_enable_param();
 bool get_ssid_enable(int ssidIdx);
+bool is_repurposed_2g_vap_active(void);
+void set_repurposed_2g_vap_status(bool status);
+int  handle_repurposed_2g_vap_status(bool status);
+bool jansson_restore_repurposed_vap();
+int  jansson_get_repurposed_vap_vlan();
 int checkGreInterface_Exist(int vlan_ID, char *bridge_name);
 bool prevalidateHotspotBlob(tunneldoc_t *pGreTunnelData);
 int  validateIpAddress(char *ipAddress);
